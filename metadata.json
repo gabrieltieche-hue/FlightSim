@@ -1,0 +1,8 @@
+{
+  "name": "Fableflight",
+  "description": "Simulateur de vol mondial 3D haute fidélité avec 13 appareils authentiques, reliefs centimétriques, scènes aéroportuaires détaillées, trafic ATC, navigation VOR/ILS, défis d'atterrissage et mode carrière.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

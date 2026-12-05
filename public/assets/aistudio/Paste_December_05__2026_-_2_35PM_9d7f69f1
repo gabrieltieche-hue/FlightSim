@@ -1,0 +1,406 @@
+Transparence importante avant tout : dans cet environnement, je dispose d’outils
+de recherche et de consultation web mais d’aucun shell ni runtime GPU/navigateur
+pour exécuter vite, tsc, les tests Node ou rendre une image WebGPU en direct. Je
+ne vais donc pas prétendre avoir exécuté le projet. En revanche, j’ai audité
+l’intégralité du code source, des shaders TSL, des workers, des assets et des
+captures fournis, puis croisé cela avec l’état de l’art de Microsoft Flight
+Simulator 2024 et de Three.js WebGPU (r187) pour vous livrer un diagnostic
+chirurgical et un plan d’architecture complet.
+
+1. Diagnostic chirurgical de votre code actuel : pourquoi il est encore loin de MSFS 2024
+
+Votre base technique est déjà très solide (WebGPU/TSL, origine flottante ENU en
+f64 dans src/core/geodesy.ts, modèle de vol 6-DoF dans
+src/physics/flightPhysics.ts, vrais maillages Blender .bin.gz FFAC, pack EBAW
+FFSC v3, base OurAirports/Navaids/Éoliennes).
+Mais l’inspection ligne par ligne révèle 7 plafonds techniques précis qui
+brident aujourd’hui le réalisme :
+
+1.1 Le monde 3D hors EBAW est vide, alors que les librairies sont déjà installées
+
+  - Dans package.json, pmtiles@^4.5.0, @mapbox/vector-tile@^3.0.0 et pbf@^5.2.1
+    sont déjà installés, mais jamais importés dans src/.
+  - Dans src/world/WorldTerrainManager.ts (ligne 297), fetchVector est forcé à
+    false.
+  - Dans src/workers/terrainWorker.ts (ligne 441), houseMatrices, towerMatrices,
+    coniferMatrices, broadleafMatrices renvoient tous new Float32Array(0)
+    (emptyF32).
+  - Dans src/world/GroundDetailScatter.ts (ligne 77), tout le scatter s’éteint
+    au-dessus de 110 m AGL (if (cameraAglM > 110)) et ne génère que de l’herbe.
+  - Résultat : en dehors de la zone d’Anvers (EBAW via EbawSceneryManager), des
+    lieux comme Paris, New York, San Francisco, Courchevel ou Tokyo n’ont aucun
+    bâtiment 3D, aucune forêt 3D, aucune route illuminée la nuit et aucun pont.
+
+1.2 Pas de RenderPipeline WebGPU, pas de reversedDepthBuffer, et IBL figée
+
+  - Dans src/engine/FlightEngine.ts :
+      - Ligne 190 : new THREE.PerspectiveCamera(60, width /
+        height, 0.25, 160000) donne un ratio far/near de 640 000:1 sans
+        reversedDepthBuffer: true sur WebGPURenderer. Sans Reverse-Z, la
+        précision flotteur s’effondre au-delà de quelques kilomètres (d’où les
+        bidouilles polygonOffset et embankment de 3.2 m dans
+        src/engine/runwayBuilder.ts).
+      - Ligne 211 : this.scene.environment est figée une fois au démarrage sur
+        RoomEnvironment (un studio blanc). Conséquence : au coucher de soleil ou
+        de nuit, le titane du SR-71 ou le fuselage de l’A350 continuent de
+        refléter une boîte blanche neutre au lieu du ciel réel.
+      - Le rendu appelle directement this.renderer.render(this.scene,
+        this.camera) : zéro Bloom HDR sur les
+        phares/PAPI/strobes/postcombustion/lumières nocturnes, zéro GTAO (ombres
+        de contact), zéro TRAA (scintillement des marquages et des câbles), et
+        zéro auto-exposition photométrique.
+
+1.3 Nuages 2D sur un plan unique et ciel analytique simplifié
+
+  - Dans src/engine/shaders/tslMaterials.ts :
+      - createCloudLayerMaterial projette une couche 2D plate à 2 300 m (rayDist
+        = min(2300.0 / up, 29000.0)), attachée au dôme autour de
+        camera.position. On ne peut jamais traverser un nuage, ni voler entre
+        deux couches (cumulus + cirrus) ; vus de biais ou en descente, les
+        nuages s’aplatissent comme une toile peinte (visible sur les 2 captures
+        fournies).
+      - createSkyDomeMaterial repose sur un gradient pow(1 - upAmt, 2.5) et des
+        étoiles en blocs floor(dir * 220.0) qui pixellisent. Il manque la
+        diffusion multiple Rayleigh/Mie + ozone dépendant de l’altitude (crucial
+        de 0 à 80 000 ft en SR-71/Starship) et la perspective aérienne
+        volumétrique dans les vallées.
+
+1.4 Terrain limité au DEM AWS Terrarium z14 + étirement de textures sur les pentes
+
+  - terrainWorker.ts plafonne l’altitude à demZ = Math.min(z, 14) (~10–20
+    m/pixel), ce qui arrondit les arêtes alpines (Courchevel, Cervin, Lukla,
+    Paro).
+  - sampleVertexDisplacementOffset injecte des ondes sin(wx * 0.022) * cos(wz
+    * 0.024) uniformes et artificielles.
+  - Dans createTerrainNodeMaterial, la texture satellite est uniquement projetée
+    en planaire XZ : sur toute falaise > 25° (visible sur les falaises côtières
+    de la capture 1), les pixels s’étirent en bandes floues.
+  - La détection d’eau (sat.b - sat.r > 0.02 && lum < 0.32) rate les fleuves
+    boueux, lacs alpins en altitude (Queenstown 357m) et provoque des faux
+    positifs sur les toits sombres/bleus. Quant à oceanMesh, il reste à une
+    altitude globale unique et ignore l’écume de déferlement selon la pente
+    côtière.
+
+1.5 Écart important sur les avions, les cockpits 3D et les effets aéro
+
+  - 5 avions sur 13 (b747, c130, bonanza, c172, dr400) passent par
+    buildProceduralAirframe, avec géométries simples et un cockpit 3D factice
+    (buildCockpitGroup : 1 rectangle MeshBasicMaterial figé affichant "250" et
+    "FL180" codés en dur dans src/engine/aircraftTextures.ts !).
+  - Même les 8 avions Blender FFAC (.bin.gz) perdent leur cockpit dédié à
+    l’intérieur (cockpitHideMeshes cache la verrière/nez mais réaffiche le même
+    panneau 2D statique).
+  - Il manque les matériaux physiques avioniques (verrière réfractive avec
+    gouttes de pluie dynamiques et essuie-glaces, clearcoat + micro-normales de
+    rivets sur createFablePlaneMaterial, salissures/usure, déformation souple
+    des ailes wing flex), et zéro VFX physique (contrails, vortex de bout
+    d’aile, cône de condensation Mach 1, fumée de pneus au toucher, embruns sur
+    piste mouillée, distorsion thermique des tuyères).
+
+1.6 Aéroports génériques hors EBAW et physique d’environnement basique
+
+  - runwayBuilder.ts génère une piste droite isolée avec 1 tour et 1 hangar
+    génériques (même pour JFK, San Francisco ou Schiphol).
+  - Les ombres solaires n’utilisent qu’une seule shadow map 2048×2048 couvrant
+    ±span (~100 m autour de l’avion) : dès qu’on s’éloigne de l’appareil, tout
+    le relief et les bâtiments perdent leurs ombres portées.
+  - Dans flightPhysics.ts, la turbulence est une sinusoïde purement temporelle
+    (Math.sin(t * 0.65)), déconnectée du relief réel (dhdx, dhdz,
+    valleyCurvature pourtant déjà calculés dans
+    WorldTerrainManager.sampleSurfaceInfo !).
+
+2. Architecture pour atteindre le niveau visuel de MSFS 2024 (en WebGPU + TSL)
+
+Voici comment transformer chaque sous-système pour rivaliser avec Microsoft
+Flight Simulator 2024, en exploitant les capacités natives de three/webgpu (r187
+déjà présent dans votre package.json).
+
+Pilier A — Pipeline de rendu cinéma WebGPU (RenderPipeline, Reverse-Z, CSM, Photométrie)
+
+1.  Activer reversedDepthBuffer: true dans new THREE.WebGPURenderer({
+    reversedDepthBuffer: true, ... }) :
+      - Sur un simulateur allant de 0.10 m (instrumentation cockpit) à 160 km
+        (horizon stratosphérique), le Reverse-Z place la précision flottante
+        près de l’horizon tout en conservant le Early-Z matériel (à l’inverse de
+        logarithmicDepthBuffer qui force frag_depth et coupe le Early-Z).
+      - Attention connue Three.js r183+ : WebGPURenderer inverse automatiquement
+        le signe du polygonOffset, pensez à vérifier les décalcomanies de
+        piste/marquages.
+2.  Passer sur THREE.RenderPipeline + MRT (output, emissive, normal, velocity) :
+      - Bloom HDR sélectif par MRT (bloom(emissivePass)) : seuls les feux PAPI,
+        strobes, tuyères PC, phares d’atterrissage, MFD nocturnes et lampadaires
+        dépassent le seuil HDR (> 1.0) et rayonnent proprement sans bruler les
+        nuages.
+      - GTAO (ao() de GTAONode) : ajoute immédiatement des ombres de contact
+        réalistes dans les recoins du cockpit, sous les trappes de train et à la
+        jonction murs/sol des villes.
+      - TRAA (TRAANode) : stabilise les lignes de pistes au loin, les éoliennes,
+        la végétation et le raymarching des nuages/ombres.
+      - SSR (SSRNode) : reflets réalistes sur l’asphalte mouillé sous la pluie,
+        les surfaces d’eau et la carlingue.
+3.  Ombres Cascadées (CSM) ou Virtual Shadow Maps (@poqpoq/sundial) :
+      - Remplacer la shadow map unique 2048×2048 par 3 à 4 cascades (0–45 m
+        ultra-précise pour le cockpit/aile, 45–350 m pour l’aéroport, 350–4000 m
+        pour les montagnes), ou un clipmap virtuel GPU sur
+        sunLight.shadow.shadowNode.
+4.  Auto-exposition photométrique (Eye Adaptation) :
+      - Comme le moteur photométrique de MSFS 2024, calculez la luminance
+        logarithmique moyenne de la scène dans un petit compute pass mip-chain
+        (ou downsample 16×16) pour piloter l’exposition TSL : regarder les
+        cadrans sombres éclaircit l’intérieur, regarder le pare-brise face au
+        soleil assombrit le tableau de bord.
+
+Pilier B — Ciel Physique & Vrais Nuages Volumétriques 3D Traversables
+
+1.  Atmosphère de Sébastien Hillaire (EGSR 2020) + IBL Compute 1 ms :
+      - Intégrer la pile de LUT de Hillaire (ou directement @pmndrs/sky conçu
+        pour three/webgpu >= 0.186) :
+          - Transmittance + Multi-Scattering + Sky-View LUT + Aerial Perspective
+            Froxel 3D (32×32×32). Cela supprime le brouillard exponentiel
+            uniforme FogExp2 pour le remplacer par un voile atmosphérique dont
+            la couleur varie physiquement entre l’ombre d’une vallée et les
+            sommets ensoleillés, de 0 m jusqu’à l’orbite (parfait pour le
+            Starship et le SR-71 à 80 000 ft).
+          - PMREM Compute Pass (~1 ms) : chaque variation d’heure UTC ou de
+            couverture nuageuse met à jour scene.environment en temps réel — vos
+            avions reflètent réellement l’aube rose, la brume dorée ou la nuit
+            étoilée.
+          - Ciel nocturne résolu : catalogue d’étoiles ponctuelles anti-aliasées
+            + Voie Lactée + éclairement lunaire Oren-Nayar.
+2.  Nuages Volumétriques 3D (Nubis / MSFS) + Couche Cirrus haute altitude :
+      - Générer au boot via WGSL Compute Shader deux textures 3D répétables :
+          - Shape Noise (128³ RGBA) : Perlin-Worley basse/moyenne fréquence pour
+            sculpter les tours de cumulus et enclumes de cumulonimbus.
+          - Detail Erosion Noise (32³ RGB) : Worley haute fréquence pour
+            "éroder" les bords (volutes cotonneuses au zoom).
+      - Rendu raymarché à 1/2 résolution avec reprojection temporelle + Blue
+        Noise spatio-temporel (type pmndrs/clouds / Nubis³) :
+          - Marche sur coquille sphérique réelle ([cloudBaseM, cloudBaseM +
+            cloudDepthM], par ex. 1 200 m – 4 500 m) → l’avion pénètre
+            physiquement dans les nuages (transition progressive vers du
+            brouillard blanc volumétrique + perte de repères visuels = vrai vol
+            IFR/IMC).
+          - Modèle lumineux avancé : absorption Beer-Lambert + Beer-Powder
+            (aspect brillant/croustillant des volutes), phase de
+            Henyey-Greenstein à 2 lobes (g1 = 0.8 pour le silver lining autour
+            du soleil, g2 = -0.3 pour la diffusion arrière), multi-scattering
+            approximé par octaves, et éclairs volumétriques internes dans les
+            cumulonimbus.
+          - Deuxième couche fine en altitude (8 500 – 11 000 m) : Cirrus /
+            Cirrostratus fibreux via curl-noise 2D (ajout majeur de MSFS 2024),
+            quasi gratuit en GPU.
+          - Ombres de nuages cohérentes au sol et sur l’avion : projection d’une
+            shadow-map nuageuse (512×512) basée sur la Weather Map 2D,
+            remplaçant les disques flous par de vraies ombres de masses
+            nuageuses.
+
+Pilier C — Terrain "4 000× Détail" + Villes & Forêts Mondiales (avec les deps déjà dans votre repo)
+
+1.  Upgrade DEM : Mapterhorn (Copernicus + LiDAR nationaux) devant AWS Terrarium
+    :
+      - Dans terrainWorker.ts, placez Mapterhorn
+        (https://tiles.mapterhorn.com/... ou PMTiles terrain) avant AWS
+        Terrarium : il agrège swissALTI3D (jusqu’à 0,5 m), les données LiDAR
+        européennes (dont IGN RGE ALTI), et USGS 3DEP avec encodage Terrarium
+        natif. Vos Alpes, Pyrénées et Rocheuses gagneront des arêtes vives
+        spectaculaires.
+2.  Fin de l’étirement sur falaises + Micro-relief PBR + Saisons/Météo
+    dynamiques :
+      - Triplanar Slope Shading dans createTerrainNodeMaterial : dès que
+        geomSlope > 0.22, fondez l’orthophoto étirée vers un atlas PBR rocheux
+        (granit, basalte, calcaire stratifié) projeté en triplanaire XZ/XY/YZ
+        avec normalNode haute fréquence.
+      - Parallax Occlusion Mapping (POM) & Micro-detail proche du sol (< 350 m)
+        : remplacez la sinusoïde régulière sampleVertexDisplacementOffset par un
+        heightfield multi-octave (cailloux, sillons de champs, fissures
+        d’asphalte) utilisé en steep parallax dans terrainMaterial : à
+        l’atterrissage ou en vue piste, le sol a une vraie profondeur
+        centimétrique sans exploser le nombre de triangles.
+      - Surfaces mouillées & enneigées dynamiques :
+          - Si rainIntensity > 0.1, réduire roughnessNode vers 0.08–0.18 dans
+            les creux plats (geomSlope < 0.03, flaques modulées par un bruit
+            lent) pour créer des flaques miroir qui reflètent le ciel et les
+            feux de piste.
+          - Ajouter une accumulation de neige dépendant de l’altitude, de la
+            pente et du déneigement (zéro neige sur les pistes/routes bitumées
+            et falaises > 40°).
+3.  Débloquer enfin pmtiles + @mapbox/vector-tile + pbf pour le Monde Entier :
+      - Dans terrainWorker.ts (fetchVector: true), téléchargez les tuiles
+        vectorielles gratuites OpenFreeMap (tiles.openfreemap.org/planet) ou
+        Overture Maps (buildings.pmtiles) :
+          - Bâtiments 3D réels : utilisez render_height / height / num_floors et
+            roof_shape (gabled, hipped, pyramidal, dome, flat) pour générer dans
+            le worker une géométrie fusionnée par tuile avec toits en pente
+            (tuiles rouges, ardoise, gravier), façades texturées par atlas
+            procédural + fenêtres émissives aléatoires la nuit (lues sur le
+            canal emissive du MRT pour briller dans le bloom !).
+          - Réseaux routiers, ponts & lampadaires nocturnes : extrudez les
+            ponts/viaducs sur le layer transportation (brunnel=bridge), peignez
+            les routes/autoroutes en overlay anti-étirement sur le terrain, et
+            placez des instances de points lumineux chauds/blancs le long des
+            axes majeurs la nuit + NASA Black Marble en orbite/croisière haute.
+          - Forêts & 23 Biomes 3D : utilisez landuse=forest / natural=wood +
+            latitude/altitude pour générer des millions d’arbres (conifères
+            alpins, feuillus tempérés, palmiers tropicaux, variation
+            automne/hiver), découpés automatiquement hors des polygones aeroway
+            et water. Utilisez le GPU Indirect Drawing + Compute
+            Frustum/Distance Culling (drawIndexedIndirect dispo depuis Three
+            r170+) avec imposteurs octaédriques au-delà de 1,5 km : c’est le
+            secret pour afficher 100 000+ arbres à 60+ FPS !
+          - Masque d’eau vectoriel + Écume côtière : utilisez la couche
+            vectorielle water / waterway pour rendre rivières et lacs à leur
+            vraie altitude (ex : lac de Queenstown à 357 m ou d’Annecy à 447 m),
+            avec carte de profondeur côtière générant de l’écume animée sur le
+            rivage et une transition turquoise → bleu profond (absorption de
+            Beer-Lambert).
+4.  Photogrammétrie 3D Tiles Hybride (Optionnel type MSFS) :
+      - Intégrer 3d-tiles-renderer (NASA-AMMOS) pour charger en option (via clé
+        Google Map Tiles API ou jeux de données ouverts type PLATEAU / villes
+        OGC 3D Tiles) les vrais maillages photogrammétriques dans un rayon
+        de 4–9 km autour de l’avion, avec re-éclairage par notre ciel +
+        lampadaires la nuit.
+
+Pilier D — Avions, Cockpits 3D Vivants & Effets Aérodynamiques (Niveau Study-Level)
+
+1.  Moderniser createFablePlaneMaterial (tslMaterials.ts) avec
+    MeshPhysicalNodeMaterial :
+      - Clearcoat aéronautique (clearcoat: 0.85, clearcoatRoughness: 0.12) sur
+        les peintures civiles (PAINT/LIVERY), contrasté avec roughness matte
+        (0.88) sur les pneus et anisotropie sur les anneaux d’entrée d’air et
+        tuyères titane.
+      - Micro-normal map de rivets & tôles (oil-canning) : injecter une normal
+        map haute fréquence dans normalNode pour que la lumière rasante révèle
+        chaque ligne de structure et rivet sur l’A350, le Concorde ou le
+        F/A-18C.
+      - Wing Flex dynamique en TSL : dans le positionNode des ailes, ajouter une
+        flexion verticale quadratique flex = clamp((gForce - 1.0) * 0.18 +
+        liftShake, -0.4, 1.8) * pow(abs(aBodyPos.x) / halfSpan, 2.0). Lors des
+        turbulences ou de l’arrondi à l’atterrissage, voir les ailes de l’A350
+        ou du B747 fléchir puis se détendre au toucher change radicalement la
+        perception de masse !
+      - Verrière réfractive + Gouttes de pluie & Essuie-glaces : shader TSL sur
+        glassMat avec déformation des gouttes pilotée par le vecteur vitesse
+        relatif (tasKnots pousse les gouttes vers l’arrière et les côtés sur la
+        verrière !) + arc d’essuie-glaces propre en mode cockpit.
+2.  Remplacer buildCockpitGroup par un vrai Cockpit 3D Instrumenté & HUD
+    Collimaté :
+      - Écrans PFD / ND / ECAM / G1000 dynamiques à 30 Hz : reliez un
+        CanvasTexture piloté par TelemetrySnapshot + ap + nav directement aux
+        écrans 3D dans le cockpit (horizon artificiel, rubans vitesse/altitude,
+        cap magnétique, CDI/Glideslope ILS, carte radar, N1/EGT).
+      - Animations mécaniques du cockpit : faites bouger le manche (pitch/roll),
+        les palonniers (yaw), la manette des gaz (throttle), le levier de train
+        (gear) et les volets (flaps).
+      - Vrai HUD collimaté à l’infini sur le verre combinateur des F/A-18C,
+        F-22A, F-4E, Concorde et A350 : projetez le vecteur vitesse (FPV),
+        l’échelle de tangage et l’axe ILS via la direction vue-objet de sorte
+        que la réticule reste calée sur le seuil de piste même quand vous bougez
+        la tête !
+      - Remplacement progressif des 5 avions procéduraux (b747, c130, bonanza,
+        c172, dr400) : soit par export Blender/GLB optimisé Draco, soit en
+        important des maillages détaillés avec vraie verrière transparente,
+        intérieur complet et trains oléo-pneumatiques multi-pièces.
+3.  Suite complète de VFX Aérodynamiques Temps Réel :
+      - Traînées de condensation (Contrails) : ruban géométrique GPU derrière
+        chaque moteur au-dessus de 26 000 ft qui s’élargit et dérive avec le
+        vent.
+      - Vortex de bout d’aile & d’apex : activés quand aoaDeg > 11° ou gForce
+        > 2.2 (F/A-18C, F-22A, A350 en approche humide).
+      - Cône de vapeur transsonique (Prandtl-Glauert) : coquille conique animée
+        par bruit radial autour du fuselage entre Mach 0.96 et Mach 1.04.
+      - Fumée de pneus au toucher + Embruns sur piste mouillée : émission de
+        bouffées volumétriques douces au contact exact des roues (state.onGround
+        && !wasOnGround), proportionnelles au taux de chute (vsFpm), et gerbes
+        d’eau derrière les roues si rainIntensity > 0.25.
+      - Heat Shimmer : perturbation UV légère en post-process derrière les
+        tuyères à plein gaz/PC.
+
+Pilier E — Aéroports "Vivants" & Aérologie CFD
+
+1.  Aéroports générés depuis les vraies géométries vectorielles OSM (aeroway) :
+      - Au lieu d’un rectangle isolé dans runwayBuilder.ts, parsez
+        aeroway=runway, taxiway, apron, terminal, hangar depuis les tuiles
+        vectorielles : vous obtenez automatiquement les vraies bretelles
+        courbes, les lignes jaunes axiales de taxiway, les marquages de portes,
+        et les feux d’approche séquentiels (rabbit lights animés à 2 Hz) pour
+        les 30 000+ aéroports.
+      - Ajouter l’animation indépendante de compression oléo-pneumatique sur
+        chaque jambe de train (avant / gauche / droite) et le pincement au sol
+        sur les pistes en pente comme Courchevel (18,5 %).
+2.  Trafic Aérien Live (adsb.lol) + Trafic au sol :
+      - Comme indiqué dans fr.lng (Trafic : adsb.lol), interroger l’API publique
+        adsb.lol dans un rayon de 80 km autour de l’avion et instancier des
+        avions IA interpolés avec leurs feux stroboscopiques, traînées de
+        condensation et callsigns sur la carte VFR !
+
+3. Six Idées Révolutionnaires (pour dépasser même MSFS 2024)
+
+Vous disposez déjà de MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API dans metadata.json
+et d’une architecture 100 % navigateur WebGPU. Voici 6 fonctionnalités
+différenciantes qui peuvent rendre votre simulateur mémorable :
+
+1.  ATC & Copilote Vocal Multimodal via Gemini (Zéro Latence, Phraséologie OACI
+    réelle)
+      - Branchez votre AtcController (src/fableflight/atc.ts) à un endpoint
+        serveur Gemini + audio : vous parlez en français ou en anglais au micro
+        ([Space]/Push-to-Talk), l’ATC vous répond avec une vraie voix radio
+        filtrée (passe-bande VHF + souffle radio) adaptée à votre piste, votre
+        QNH, le METAR réel et le trafic autour de vous, tandis qu’un copilote
+        peut exécuter les check-lists (getAircraftChecklists) ou régler les
+        fréquences NAV/ILS sur commande vocale.
+2.  Aérologie CFD Temps Réel par Compute Shader WebGPU sur le Relief
+      - WorldTerrainManager.sampleSurfaceInfo calcule déjà dhdx, dhdz et
+        valleyCurvature. Alimentez une grille 3D (48×48×12) en Compute Shader
+        WebGPU avec le vent météo réel pour calculer le vrai champ de vecteur
+        vent 3D autour de l’avion : ascendances de pente en longeant les crêtes
+        alpines, cisaillement/rotors rabattants derrière le Rocher de Gibraltar
+        ou les falaises de Madère, et un mode optionnel "Vision Flux CFD" qui
+        affiche les filets d’air colorés autour des ailes et montagnes pour
+        l’école de pilotage !
+3.  Aéroports & Monuments Phares en 3D Gaussian Splatting (3DGS) sur WebGPU
+      - MSFS 2024 souffre encore de photogrammétrie "fondue" (melted buildings)
+        à basse altitude. Grâce à 3d-tiles-renderer + tri GPU WebGPU
+        (3D-Tiles-RendererJS-3DGS-Plugin), vous pouvez hybrider les approches
+        emblématiques (Courchevel, Lukla, Saint-Barth, Golden Gate,
+        Mont-Saint-Michel) avec du 3D Gaussian Splatting pour un photoréalisme
+        quasi photographique à 2 mètres du sol.
+4.  "Living Weather Career" piloté par les événements réels
+      - Relier votre excellent module Carrière (src/fableflight/career.ts) aux
+        flux METAR / RainViewer / feux actifs NASA FIRMS : proposer en temps
+        réel des missions de reconnaissance ou largage d’eau (C-130H) sur de
+        vraies zones d’incendie, d’évacuation sanitaire par vraie tempête, ou de
+        ravitaillement arctique avec pistes glacées modifiant réellement
+        l’adhérence de freinage dans flightPhysics.ts.
+5.  Studio Replay "Airshow Director" & Défis "Ghost" Partageables par URL
+      - Votre buffer de replay 90s (replayBuffer dans FlightEngine.ts) pèse
+        quelques dizaines de Ko. Transformez-le en ruban de télémétrie 3D dans
+        le ciel (coloré par G/vitesse/incidence pour analyser l’arrondi),
+        ajoutez une caméra "Téléobjectif Tour de Contrôle" avec profondeur de
+        champ bokeh et tremblement de passage bas, et exportez un lien URL
+        compact permettant à n’importe quel joueur de voler en formation contre
+        votre avion fantôme ("Ghost") sur les 17 défis d’atterrissage !
+6.  Mode "Walkaround & Inspection Pré-Vol" + Dégradation/Pannes Physiques
+    Visuelles
+      - MSFS 2024 a introduit le Walkaround (sortir de l’avion avant le vol) :
+        grâce à vos modèles FFAC qui séparent déjà chaque pièce mobile (nose
+        fork, door 1l, reverser, flap), permettez au joueur de marcher autour de
+        l’appareil au sol pour retirer les caches pitot, inspecter la
+        compression des trains, ouvrir la porte passagers [K] ou la rampe cargo
+        du C-130H, avec pannes visuelles réelles (fuite d’huile sur pare-brise,
+        pneu crevé, feu moteur visible).
+
+4. Feuille de route priorisée (ordre optimal Impact / Temps)
+
+| Phase                                        | Chantiers exacts dans votre codebase                                                                                                                                                                                                                                                                                                                                                              | Impact visuel                                                                          |
+| :------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------- |
+| **Sprint 1 — Fondations HDR & Lumière**      | 1\. `reversedDepthBuffer: true` sur `WebGPURenderer` (`FlightEngine.ts`)<br>2\. `THREE.RenderPipeline` + `BloomNode` (MRT `emissive`) + `GTAONode` + `TRAANode`<br>3\. Ciel Hillaire + IBL PMREM Compute 1 ms (`@pmndrs/sky`) remplaçant `RoomEnvironment`<br>4\. CSM (3 cascades d’ombres)                                                                                                       | **Passage immédiat d’un rendu jeu vidéo plat à un rendu photoréaliste calibré**        |
+| **Sprint 2 — Le Vrai Monde 3D**              | 5\. Brancher `pmtiles` + `@mapbox/vector-tile` + `pbf` dans `terrainWorker.ts` (`OpenFreeMap` + `Overture Buildings`) : bâtiments 3D à toits en pente, routes, lumières de nuit, masques d’eau précis<br>6\. Cascade DEM **Mapterhorn** + **Triplanar slope rock** + **POM micro-relief** dans `tslMaterials.ts`<br>7\. Forêts 3D par biome en `InstancedMesh` GPU-culled (`drawIndexedIndirect`) | **Des villes, montagnes et côtes crédibles partout sur Terre, de jour comme de nuit**  |
+| **Sprint 3 — Ciel Volumétrique & Eau**       | 8\. Raymarcher nuages volumétriques 3D (Compute 3D Worley-Perlin + reprojection temporelle + layer Cirrus + pénétration IMC)<br>9\. Écume de rivage + flaques dynamiques sur piste mouillée + gouttes réfractives & essuie-glaces sur verrière                                                                                                                                                    | **Signature visuelle MSFS 2024 lors des approches météo et levers/couchers de soleil** |
+| **Sprint 4 — Cockpits, VFX & Révolution IA** | 10\. Vrais écrans PFD/ND/ECAM 30 Hz + HUD collimaté + manettes animées dans le cockpit 3D<br>11\. `wing flex` TSL, clearcoat/rivets, contrails, vortex, cône Mach 1, fumée de toucher<br>12\. Trafic ADS-B `adsb.lol`, ATC vocal Gemini, Aérologie CFD Compute Shader & Ghost Replay                                                                                                              | **Simulateur complet "next-gen", immersif et unique sur le Web**                       |
+
+Si vous le souhaitez, dites-moi par quel pilier vous voulez commencer (par
+exemple 1) le RenderPipeline + Ciel/IBL + Triplanar terrain, ou 2) le câblage
+complet pmtiles/@mapbox/vector-tile pour les villes 3D, routes et forêts dans
+terrainWorker.ts, ou 3) les nuages volumétriques 3D en TSL), et je vous écrirai
+directement les modules et shaders TSL complets prêts à intégrer dans vos
+fichiers.
